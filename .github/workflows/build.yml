@@ -1,4 +1,5 @@
 name: Build Flutter
+
 on:
   workflow_dispatch:
     inputs:
@@ -9,6 +10,9 @@ on:
         description: release atau debug
         default: release
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,7 +21,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.32.8'
+          flutter-version: "3.32.8"
           channel: stable
 
       - name: Download source ZIP from release
@@ -25,11 +29,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p source
-          gh release download "${{ inputs.tag }}" --repo ${{ github.repository }} --pattern "*.zip" --dir source
-          cd source && unzip -o *.zip
-          # sesuaikan kalau struktur folder beda
-          if [ -f pubspec.yaml ]; then ROOT=.; else ROOT=$(find . -name pubspec.yaml | head -1 | xargs dirname); fi
-          echo "PROJECT_ROOT=$ROOT" >> $GITHUB_ENV
+          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" --pattern "*.zip" --dir source
+          unzip -o "source/*.zip" -d source/extracted
+
+          PUBSPEC_PATH=$(find source/extracted -name "pubspec.yaml" -type f | head -n 1)
+          if [ -z "$PUBSPEC_PATH" ]; then
+            echo "pubspec.yaml tidak ditemukan di dalam ZIP"
+            exit 1
+          fi
+
+          PROJECT_ROOT=$(dirname "$PUBSPEC_PATH")
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
 
       - name: Flutter build
         run: |
@@ -43,5 +53,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: app-release
+          name: app-apk
           path: "**/build/app/outputs/flutter-apk/*.apk"
