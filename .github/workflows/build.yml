@@ -1,18 +1,27 @@
-name: Flutter Build
+name: Build Flutter APK
 
 on:
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: "GitHub Release tag berisi file ZIP project"
+      zip_url:
+        description: 'URL to base project zip'
         required: true
-      build_type:
-        description: "release atau debug"
+      build_mode:
+        description: 'release | debug'
+        default: 'release'
         required: true
-        default: "release"
-      user_id:
-        description: "Telegram User ID"
+      package_name:
+        description: 'New package name (optional)'
         required: false
+      app_name:
+        description: 'New app display name (optional)'
+        required: false
+      icon_url:
+        description: 'Icon URL (optional)'
+        required: false
+      build_id:
+        description: 'Build ID'
+        required: true
 
 jobs:
   build:
@@ -20,79 +29,95 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Download ZIP from Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download & extract base zip
         run: |
-          set -e
-          echo "Downloading release asset for tag: ${{ inputs.release_tag }}"
-          mkdir -p project
-          gh release download "${{ inputs.release_tag }}" --repo "${{ github.repository }}" --pattern "*.zip" --dir .
-          ZIP_FILE=$(ls *.zip | head -1)
-          echo "ZIP: $ZIP_FILE"
-          unzip -o "$ZIP_FILE" -d project
-          # Auto-detect flutter root
-          if [ -f project/pubspec.yaml ]; then
-            ROOT=project
+          curl -L --fail -o project.zip "${{ inputs.zip_url }}"
+          mkdir -p work
+          unzip -q project.zip -d work
+          # Cari folder yang berisi pubspec.yaml
+          if [ -f "work/pubspec.yaml" ]; then
+            SRC="work"
           else
-            PUBSPEC=$(find project -maxdepth 3 -name pubspec.yaml | head -1)
-            if [ -z "$PUBSPEC" ]; then
-              echo "❌ pubspec.yaml tidak ditemukan!"
-              exit 1
-            fi
-            ROOT=$(dirname "$PUBSPEC")
+            SRC=$(find work -maxdepth 3 -name pubspec.yaml -printf '%h\n' | head -1)
           fi
-          echo "ROOT=$ROOT" >> $GITHUB_ENV
-          echo "Detected Flutter root: $ROOT"
+          if [ -z "$SRC" ]; then echo "❌ pubspec.yaml tidak ditemukan"; exit 1; fi
+          mv "$SRC" project
+          echo "PROJECT_DIR=project" >> $GITHUB_ENV
+          ls -la project
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: "temurin"
-          java-version: "17"
+          distribution: 'zulu'
+          java-version: '17'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.24.0"
-          channel: "stable"
+          flutter-version: '3.24.5'
+          channel: 'stable'
           cache: true
 
-      - name: Flutter Doctor
-        run: flutter doctor -v
+      - name: Apply modifications
+        run: |
+          cd project
+          if [ -n "${{ inputs.package_name }}" ]; then
+            OLD=$(grep -rhoP 'applicationId\s+"\K[^"]+' android/app/build.gradle* 2>/dev/null | head -1)
+            echo "Old package: $OLD"
+            if [ -n "$OLD" ]; then
+              grep -rl "$OLD" --include='*.gradle' --include='*.kts' --include='*.xml' --include='*.dart' --include='*.kt' --include='*.java' . 2>/dev/null | \
+                xargs -r sed -i "s|$OLD|${{ inputs.package_name }}|g" || true
+              find . -path "*/kotlin/$OLD*" -type d 2>/dev/null | while read d; do
+                NEWPATH=$(echo "$d" | sed "s|${OLD//./\/}|${{ inputs.package_name }}|g")
+                mkdir -p "$NEWPATH" && mv "$d"/* "$NEWPATH"/ 2>/dev/null || true
+              done
+            fi
+          fi
+          if [ -n "${{ inputs.app_name }}" ]; then
+            sed -i "s|android:label=\"[^\"]*\"|android:label=\"${{ inputs.app_name }}\"|" android/app/src/main/AndroidManifest.xml || true
+          fi
+          if [ -n "${{ inputs.icon_url }}" ]; then
+            curl -L --fail -o icon_new.png "${{ inputs.icon_url }}" || true
+            if [ -f icon_new.png ]; then
+              for d in android/app/src/main/res/mipmap-*; do
+                cp icon_new.png "$d/ic_launcher.png" 2>/dev/null || true
+              done
+            fi
+          fi
 
-      - name: Pub Get
-        working-directory: ${{ env.ROOT }}
-        run: flutter pub get
+      - name: Flutter pub get
+        run: cd project && flutter pub get
 
       - name: Build APK
         id: build
-        working-directory: ${{ env.ROOT }}
-        shell: bash
+        continue-on-error: true
         run: |
+          cd project
           set -o pipefail
-          if [ "${{ inputs.build_type }}" = "release" ]; then
-            flutter build apk --release 2>&1 | tee build.log
+          if [ "${{ inputs.build_mode }}" = "release" ]; then
+            flutter build apk --release 2>&1 | tee ../build.log
           else
-            flutter build apk --debug 2>&1 | tee build.log
+            flutter build apk --debug 2>&1 | tee ../build.log
           fi
+          APK=$(find build/app/outputs -name "*.apk" | head -1)
+          if [ -z "$APK" ]; then echo "APK not produced"; exit 1; fi
+          cp "$APK" ../output.apk
+          ls -la ../output.apk
 
       - name: Upload APK
-        if: success()
+        if: steps.build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: apk
-          path: ${{ env.ROOT }}/build/app/outputs/flutter-apk/*.apk
+          name: apk-${{ inputs.build_id }}
+          path: output.apk
           retention-days: 1
 
-      - name: Upload Build Log on Failure
-        if: failure()
+      - name: Upload failure log
+        if: steps.build.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
-          path: ${{ env.ROOT }}/build.log
-          if-no-files-found: ignore
+          name: log-${{ inputs.build_id }}
+          path: build.log
           retention-days: 1
