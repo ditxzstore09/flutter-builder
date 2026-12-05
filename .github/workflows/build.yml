@@ -31,16 +31,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full
+
       - name: Download & extract base zip
         run: |
-          curl -L --fail -o project.zip "${{ inputs.zip_url }}"
+          curl -L --fail --retry 3 -o project.zip "${{ inputs.zip_url }}"
           mkdir -p work
-          unzip -q project.zip -d work
-          # Cari folder yang berisi pubspec.yaml
+          7z x project.zip -owork -y > /dev/null
           if [ -f "work/pubspec.yaml" ]; then
             SRC="work"
           else
-            SRC=$(find work -maxdepth 3 -name pubspec.yaml -printf '%h\n' | head -1)
+            SRC=$(find work -maxdepth 4 -name pubspec.yaml -printf '%h\n' | head -1)
           fi
           if [ -z "$SRC" ]; then echo "❌ pubspec.yaml tidak ditemukan"; exit 1; fi
           mv "$SRC" project
@@ -64,7 +66,7 @@ jobs:
         run: |
           cd project
           if [ -n "${{ inputs.package_name }}" ]; then
-            OLD=$(grep -rhoP 'applicationId\s+"\K[^"]+' android/app/build.gradle* 2>/dev/null | head -1)
+            OLD=$(sed -n 's/.*applicationId[[:space:]]*"\([^"]*\)".*/\1/p' android/app/build.gradle 2>/dev/null | head -1)
             echo "Old package: $OLD"
             if [ -n "$OLD" ]; then
               grep -rl "$OLD" --include='*.gradle' --include='*.kts' --include='*.xml' --include='*.dart' --include='*.kt' --include='*.java' . 2>/dev/null | \
@@ -84,7 +86,23 @@ jobs:
               for d in android/app/src/main/res/mipmap-*; do
                 cp icon_new.png "$d/ic_launcher.png" 2>/dev/null || true
               done
+              rm -f icon_new.png
             fi
+          fi
+
+      - name: Ensure release keystore exists
+        if: inputs.build_mode == 'release'
+        run: |
+          cd project
+          if [ ! -f android/app/release.jks ] && [ ! -f android/app/upload-keystore.jks ]; then
+            keytool -genkey -v -keystore android/app/release.jks \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias androiddebugkey -storepass android -keypass android \
+              -dname "CN=Debug, OU=Debug, O=Debug, L=Debug, S=Debug, C=US"
+            sed -i 's|storeFile file(.*|storeFile file("release.jks")|' android/app/build.gradle || true
+            sed -i 's|storePassword .*|storePassword "android"|' android/app/build.gradle || true
+            sed -i 's|keyPassword .*|keyPassword "android"|' android/app/build.gradle || true
+            sed -i 's|keyAlias .*|keyAlias "androiddebugkey"|' android/app/build.gradle || true
           fi
 
       - name: Flutter pub get
@@ -96,13 +114,11 @@ jobs:
         run: |
           cd project
           set -o pipefail
-          if [ "${{ inputs.build_mode }}" = "release" ]; then
-            flutter build apk --release 2>&1 | tee ../build.log
-          else
-            flutter build apk --debug 2>&1 | tee ../build.log
-          fi
+          MODE="${{ inputs.build_mode }}"
+          if [ -z "$MODE" ]; then MODE=release; fi
+          flutter build apk --$MODE --no-tree-shake-icons 2>&1 | tee ../build.log
           APK=$(find build/app/outputs -name "*.apk" | head -1)
-          if [ -z "$APK" ]; then echo "APK not produced"; exit 1; fi
+          if [ -z "$APK" ]; then echo "❌ APK tidak dihasilkan"; exit 1; fi
           cp "$APK" ../output.apk
           ls -la ../output.apk
 
