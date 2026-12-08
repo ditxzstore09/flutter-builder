@@ -1,139 +1,199 @@
-name: Build Flutter APK
+name: Build Flutter APK - Panel
 
 on:
   workflow_dispatch:
     inputs:
-      zip_url:
-        description: 'URL to base project zip'
-        required: true
-      build_mode:
-        description: 'release | debug'
-        default: 'release'
-        required: true
-      package_name:
-        description: 'New package name (optional)'
-        required: false
       app_name:
-        description: 'New app display name (optional)'
+        description: 'Nama Aplikasi'
+        required: true
+        default: 'SyncXxX'
+      package_name:
+        description: 'Package Name (com.xxx.xxx)'
+        required: true
+        default: 'com.example.app'
+      version_name:
+        description: 'Version Name'
+        required: true
+        default: '1.0.0'
+      version_code:
+        description: 'Version Code (angka)'
+        required: true
+        default: '1'
+      build_type:
+        description: 'Build Type'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      zip_path:
+        description: 'Path file ZIP di repo (kosongkan jika otomatis deteksi / sudah diekstrak)'
         required: false
-      icon_url:
-        description: 'Icon URL (optional)'
-        required: false
-      build_id:
-        description: 'Build ID'
+        default: ''
+      chat_id:
+        description: 'Telegram Chat ID'
+        required: true
+      bot_token:
+        description: 'Telegram Bot Token'
         required: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y p7zip-full
-
-      - name: Download & extract base zip
+      - name: Notify Start
         run: |
-          curl -L --fail --retry 3 -o project.zip "${{ inputs.zip_url }}"
-          mkdir -p work
-          7z x project.zip -owork -y > /dev/null
-          if [ -f "work/pubspec.yaml" ]; then
-            SRC="work"
-          else
-            SRC=$(find work -maxdepth 4 -name pubspec.yaml -printf '%h\n' | head -1)
-          fi
-          if [ -z "$SRC" ]; then echo "❌ pubspec.yaml tidak ditemukan"; exit 1; fi
-          mv "$SRC" project
-          echo "PROJECT_DIR=project" >> $GITHUB_ENV
-          ls -la project
+          curl -s -X POST "https://api.telegram.org/bot${{ inputs.bot_token }}/sendMessage" \
+            -d chat_id="${{ inputs.chat_id }}" \
+            -d parse_mode="HTML" \
+            -d text="⏳ <b>Build dimulai!</b>%0A%0A🏷️ App: <code>${{ inputs.app_name }}</code>%0A📦 Package: <code>${{ inputs.package_name }}</code>%0A🔢 Versi: <code>${{ inputs.version_name }}</code>+<code>${{ inputs.version_code }}</code>%0A🔨 Tipe: <code>${{ inputs.build_type }}</code>"
 
-      - name: Setup Java 17
+      - name: Prepare Flutter Source (ZIP or Direct)
+        id: source
+        run: |
+          if [ -f "pubspec.yaml" ]; then
+            echo "app_dir=." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ZIP_FILE="${{ inputs.zip_path }}"
+          if [ -z "$ZIP_FILE" ]; then
+            ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+          fi
+
+          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
+            echo "❌ File pubspec.yaml maupun file .zip tidak ditemukan!"
+            exit 1
+          fi
+
+          mkdir -p flutter_src
+          unzip -q "$ZIP_FILE" -d flutter_src
+
+          PUBSPEC_PATH=$(find flutter_src -maxdepth 3 -name "pubspec.yaml" | head -n 1)
+          if [ -z "$PUBSPEC_PATH" ]; then
+            echo "❌ pubspec.yaml tidak ditemukan di dalam $ZIP_FILE!"
+            exit 1
+          fi
+
+          APP_DIR=$(dirname "$PUBSPEC_PATH")
+          echo "app_dir=$APP_DIR" >> "$GITHUB_OUTPUT"
+          echo "Detected Flutter project at: $APP_DIR"
+
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'zulu'
           java-version: '17'
+          distribution: 'temurin'
 
-      - name: Setup Flutter
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.5'
           channel: 'stable'
           cache: true
 
-      - name: Apply modifications
+      - name: Set up Python & Generate App Icons (if script exists)
         run: |
-          cd project
-          if [ -n "${{ inputs.package_name }}" ]; then
-            OLD=$(sed -n 's/.*applicationId[[:space:]]*"\([^"]*\)".*/\1/p' android/app/build.gradle 2>/dev/null | head -1)
-            echo "Old package: $OLD"
-            if [ -n "$OLD" ]; then
-              grep -rl "$OLD" --include='*.gradle' --include='*.kts' --include='*.xml' --include='*.dart' --include='*.kt' --include='*.java' . 2>/dev/null | \
-                xargs -r sed -i "s|$OLD|${{ inputs.package_name }}|g" || true
-              find . -path "*/kotlin/$OLD*" -type d 2>/dev/null | while read d; do
-                NEWPATH=$(echo "$d" | sed "s|${OLD//./\/}|${{ inputs.package_name }}|g")
-                mkdir -p "$NEWPATH" && mv "$d"/* "$NEWPATH"/ 2>/dev/null || true
-              done
+          APP_DIR="${{ steps.source.outputs.app_dir }}"
+          if [ -f "$APP_DIR/generate_icons.py" ]; then
+            pip install --quiet Pillow
+            (cd "$APP_DIR" && python3 generate_icons.py)
+          elif [ -f "generate_icons.py" ]; then
+            pip install --quiet Pillow
+            python3 generate_icons.py
+          fi
+
+      - name: Patch Android Config (Name, Package, Version)
+        run: |
+          APP_DIR="${{ steps.source.outputs.app_dir }}"
+          MANIFEST="$APP_DIR/android/app/src/main/AndroidManifest.xml"
+          STRINGS="$APP_DIR/android/app/src/main/res/values/strings.xml"
+          GRADLE_GROOVY="$APP_DIR/android/app/build.gradle"
+          GRADLE_KTS="$APP_DIR/android/app/build.gradle.kts"
+          PUBSPEC="$APP_DIR/pubspec.yaml"
+
+          if [ -f "$MANIFEST" ]; then
+            OLD_PKG=$(grep -oP '(?<=package=")[^"]+' "$MANIFEST" | head -1 || true)
+            if [ -n "$OLD_PKG" ]; then
+              sed -i "s|$OLD_PKG|${{ inputs.package_name }}|g" "$MANIFEST"
             fi
-          fi
-          if [ -n "${{ inputs.app_name }}" ]; then
-            sed -i "s|android:label=\"[^\"]*\"|android:label=\"${{ inputs.app_name }}\"|" android/app/src/main/AndroidManifest.xml || true
-          fi
-          if [ -n "${{ inputs.icon_url }}" ]; then
-            curl -L --fail -o icon_new.png "${{ inputs.icon_url }}" || true
-            if [ -f icon_new.png ]; then
-              for d in android/app/src/main/res/mipmap-*; do
-                cp icon_new.png "$d/ic_launcher.png" 2>/dev/null || true
-              done
-              rm -f icon_new.png
-            fi
+            sed -i "s|android:label=\"[^\"]*\"|android:label=\"${{ inputs.app_name }}\"|g" "$MANIFEST"
           fi
 
-      - name: Ensure release keystore exists
-        if: inputs.build_mode == 'release'
+          if [ -f "$STRINGS" ]; then
+            sed -i "s|<string name=\"app_name\">[^<]*</string>|<string name=\"app_name\">${{ inputs.app_name }}</string>|g" "$STRINGS"
+          fi
+
+          if [ -f "$GRADLE_GROOVY" ]; then
+            sed -i "s|namespace \"[^\"]*\"|namespace \"${{ inputs.package_name }}\"|g" "$GRADLE_GROOVY"
+            sed -i "s|applicationId \"[^\"]*\"|applicationId \"${{ inputs.package_name }}\"|g" "$GRADLE_GROOVY"
+          fi
+
+          if [ -f "$GRADLE_KTS" ]; then
+            sed -i "s|namespace = \"[^\"]*\"|namespace = \"${{ inputs.package_name }}\"|g" "$GRADLE_KTS"
+            sed -i "s|applicationId = \"[^\"]*\"|applicationId = \"${{ inputs.package_name }}\"|g" "$GRADLE_KTS"
+          fi
+
+          if [ -f "$PUBSPEC" ]; then
+            sed -i "s|^version:.*|version: ${{ inputs.version_name }}+${{ inputs.version_code }}|" "$PUBSPEC"
+          fi
+
+          # Pindahkan MainActivity jika struktur folder paket lama masih dipakai
+          MAIN_ACT=$(find "$APP_DIR/android/app/src/main" \( -name "MainActivity.kt" -o -name "MainActivity.java" \) | head -n 1 || true)
+          if [ -n "$MAIN_ACT" ]; then
+            sed -i "s|^package .*|package ${{ inputs.package_name }}|" "$MAIN_ACT"
+          fi
+
+      - name: Build Flutter APK
         run: |
-          cd project
-          if [ ! -f android/app/release.jks ] && [ ! -f android/app/upload-keystore.jks ]; then
-            keytool -genkey -v -keystore android/app/release.jks \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias androiddebugkey -storepass android -keypass android \
-              -dname "CN=Debug, OU=Debug, O=Debug, L=Debug, S=Debug, C=US"
-            sed -i 's|storeFile file(.*|storeFile file("release.jks")|' android/app/build.gradle || true
-            sed -i 's|storePassword .*|storePassword "android"|' android/app/build.gradle || true
-            sed -i 's|keyPassword .*|keyPassword "android"|' android/app/build.gradle || true
-            sed -i 's|keyAlias .*|keyAlias "androiddebugkey"|' android/app/build.gradle || true
+          APP_DIR="${{ steps.source.outputs.app_dir }}"
+          cd "$APP_DIR"
+          flutter pub get
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            flutter build apk --release --build-name="${{ inputs.version_name }}" --build-number="${{ inputs.version_code }}"
+          else
+            flutter build apk --debug --build-name="${{ inputs.version_name }}" --build-number="${{ inputs.version_code }}"
           fi
 
-      - name: Flutter pub get
-        run: cd project && flutter pub get
-
-      - name: Build APK
-        id: build
-        continue-on-error: true
+      - name: Rename APK
         run: |
-          cd project
-          set -o pipefail
-          MODE="${{ inputs.build_mode }}"
-          if [ -z "$MODE" ]; then MODE=release; fi
-          flutter build apk --$MODE --no-tree-shake-icons 2>&1 | tee ../build.log
-          APK=$(find build/app/outputs -name "*.apk" | head -1)
-          if [ -z "$APK" ]; then echo "❌ APK tidak dihasilkan"; exit 1; fi
-          cp "$APK" ../output.apk
-          ls -la ../output.apk
+          APP_DIR="${{ steps.source.outputs.app_dir }}"
+          mkdir -p output
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            APK_SRC="$APP_DIR/build/app/outputs/flutter-apk/app-release.apk"
+          else
+            APK_SRC="$APP_DIR/build/app/outputs/flutter-apk/app-debug.apk"
+          fi
+          cp "$APK_SRC" "output/${{ inputs.app_name }}_v${{ inputs.version_name }}_${{ inputs.build_type }}.apk"
 
-      - name: Upload APK
-        if: steps.build.outcome == 'success'
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ inputs.build_id }}
-          path: output.apk
-          retention-days: 1
+          name: ${{ inputs.app_name }}-v${{ inputs.version_name }}-${{ inputs.build_type }}
+          path: output/*.apk
+          retention-days: 30
 
-      - name: Upload failure log
-        if: steps.build.outcome == 'failure'
-        uses: actions/upload-artifact@v4
-        with:
-          name: log-${{ inputs.build_id }}
-          path: build.log
-          retention-days: 1
+      - name: Send APK to Telegram
+        run: |
+          APK=$(find output -name "*.apk" | head -1)
+          SIZE=$(du -sh "$APK" | cut -f1)
+          curl -s -X POST "https://api.telegram.org/bot${{ inputs.bot_token }}/sendDocument" \
+            -F chat_id="${{ inputs.chat_id }}" \
+            -F document=@"$APK" \
+            -F parse_mode="HTML" \
+            -F caption="✅ <b>Build Selesai!</b>%0A%0A🏷️ <b>App:</b> ${{ inputs.app_name }}%0A📦 <b>Package:</b> <code>${{ inputs.package_name }}</code>%0A🔢 <b>Versi:</b> <code>${{ inputs.version_name }}</code> (code: ${{ inputs.version_code }})%0A🔨 <b>Tipe:</b> <code>${{ inputs.build_type }}</code>%0A📁 <b>Size:</b> <code>$SIZE</code>%0A%0A⚡ by @Zyvarno1"
+
+      - name: Notify Failure
+        if: failure()
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${{ inputs.bot_token }}/sendMessage" \
+            -d chat_id="${{ inputs.chat_id }}" \
+            -d parse_mode="HTML" \
+            -d text="❌ <b>Build Gagal!</b>%0A%0A🏷️ App: <code>${{ inputs.app_name }}</code>%0A📦 Package: <code>${{ inputs.package_name }}</code>%0A%0A🔗 https://github.com/${{ github.repository }}/actions"
